@@ -1,0 +1,104 @@
+name: Build fixed cannery artifacts
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - build/fixed-cannery
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+          cache: false
+
+      - name: Set up Gradle 9.4.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.4.1'
+
+      - name: Install Android SDK packages
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          for pkg in "platforms;android-37" "build-tools;37.0.0" "ndk;28.2.13676358" "cmake;3.22.1" "platform-tools"; do
+            echo "installing $pkg"
+            "$SDKMANAGER" --install "$pkg" || echo "::warning::sdkmanager failed for $pkg"
+          done
+
+      - name: Fetch pinned binary dependencies
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, pathlib, urllib.request
+          deps = pathlib.Path('service/deps')
+          meta = json.loads((deps / 'android-system.source.json').read_text())
+          data = base64.b64decode(urllib.request.urlopen(meta['url'], timeout=300).read())
+          assert len(data) == meta['bytes'], f"size mismatch {len(data)}"
+          assert hashlib.sha256(data).hexdigest() == meta['sha256'], "sha256 mismatch"
+          (deps / 'android-system.jar').write_bytes(data)
+          print('android-system.jar', len(data), meta['sha256'])
+
+          meta = json.loads((deps / 'mihomo.source.json').read_text())
+          gz = pathlib.Path('/tmp/mihomo.gz')
+          gz.write_bytes(urllib.request.urlopen(meta['url'], timeout=300).read())
+          assert hashlib.sha256(gz.read_bytes()).hexdigest() == meta['gz_sha256'], "gz sha256 mismatch"
+          import gzip
+          binary = gzip.decompress(gz.read_bytes())
+          assert len(binary) == meta['size'], f"size mismatch {len(binary)}"
+          assert hashlib.sha256(binary).hexdigest() == meta['sha256'], "artifact sha256 mismatch"
+          (deps / meta['artifact']).write_bytes(binary)
+          print(meta['artifact'], len(binary), meta['sha256'])
+          PY
+
+      - name: Prepare signing keystore
+        run: |
+          if [ -n "$SIGNING_KEYSTORE_B64" ]; then
+            printf '%s' "$SIGNING_KEYSTORE_B64" | base64 -d > service/local-signing.p12
+            echo "using repository signing secret"
+          else
+            keytool -genkeypair -keystore service/local-signing.p12 -storetype PKCS12 \
+              -storepass local-development -keypass local-development \
+              -alias smartvowificall -keyalg RSA -keysize 3072 -validity 10000 \
+              -dname "CN=SmartVoWifiCall Local Development"
+            echo "::warning::SIGNING_KEYSTORE_B64 secret not set; generated an ephemeral signing key"
+          fi
+          keytool -list -keystore service/local-signing.p12 -storepass local-development -alias smartvowificall
+
+      - name: Test engine
+        working-directory: engine
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build APK, engine and module
+        run: python3 service/tools/build_ci.py
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: smartvowificall-fixed-${{ github.run_number }}
+          path: service/dist/*
+          if-no-files-found: error
+          retention-days: 30
