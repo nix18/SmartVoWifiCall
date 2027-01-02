@@ -128,6 +128,10 @@ public final class FeatureLifecycleTest {
   }
   static void exclusiveRouting()throws Exception{
     try(Harness h=new Harness()){
+      h.binding.provider=false;
+      check(h.feature.binding()==null,"a probe is not a usable MMTel binding");
+      h.binding.provider=true;
+      check(h.feature.binding()==h.binding,"an authorized provider attaches");
       check(h.feature.shouldProcessCall(new String[]{"+441234567890"})==android.telephony.ims.feature.MmTelFeature.PROCESS_CALL_IMS,"ordinary call stays on IMS when registered");
       h.feature.registrationChanged(false);
       h.binding.registered=false;

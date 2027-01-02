@@ -6,12 +6,13 @@ No Android device or real engine connection is used.
 from pathlib import Path
 import ast
 import argparse
+import os
 import subprocess
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-JAVA = Path(r'C:\Program Files\Eclipse Adoptium\jdk-21.0.10.7-hotspot\bin')
+JAVA = Path(os.environ.get('JAVA_HOME', r'C:\Program Files\Eclipse Adoptium\jdk-21.0.10.7-hotspot')) / 'bin'
 parser = argparse.ArgumentParser()
 parser.add_argument('--baseline')
 parser.add_argument('--case', default='all')
@@ -76,8 +77,8 @@ final class RuntimeController {
  final Context context=new Context(); final ExecutorService worker=Executors.newSingleThreadExecutor(r->new Thread(r,"test-state")),io=Executors.newCachedThreadPool();
  final Executor binderExecutor=Runnable::run; final RootSupervisor.Snapshot snapshot=new RootSupervisor.Snapshot();
  final Map<Integer,Binding> bindings=new ConcurrentHashMap<>(); final Map<Integer,NewMmTelFeature> features=new ConcurrentHashMap<>();
- boolean allowBillable=true,radioAvailable=true,failRadioRead;int radioChecks;boolean billable(){return allowBillable;}boolean billable(int slot){return allowBillable;}boolean radioReady(Binding b){return radioAvailable;}void verifyRadioOff(Binding b)throws Exception{radioChecks++;if(!radioAvailable||failRadioRead)throw new Exception("CELLULAR_RADIO_NOT_OFF");} void kick(){} void onCallEndedRefreshOverride(Binding b){} static ImsReasonInfo reason(int c){return new ImsReasonInfo(c,0,"");}
- static final class Binding{final EngineSession engine;final RootSupervisor.Sim sim;volatile boolean registered=true,callActive,reported;Binding(EngineSession e,RootSupervisor.Sim s){engine=e;sim=s;}}
+ boolean allowBillable=true,radioAvailable=true,failRadioRead;int radioChecks;boolean billable(){return allowBillable;}boolean billable(int slot){return allowBillable;}boolean radioReady(Binding b){return radioAvailable;}void verifySendRoute(Binding b)throws Exception{radioChecks++;if(!radioAvailable||failRadioRead)throw new Exception("CELLULAR_RADIO_NOT_OFF");} void kick(){} void onCallEndedRefreshOverride(Binding b){} static ImsReasonInfo reason(int c){return new ImsReasonInfo(c,0,"");}
+ static final class Binding{final EngineSession engine;final RootSupervisor.Sim sim;volatile boolean registered=true,callActive,reported;boolean provider=true;boolean providerAllowed(){return provider;}Binding(EngineSession e,RootSupervisor.Sim s){engine=e;sim=s;}}
 }''',
  'com/smartvowificall/ims/NewSms.java': '''package com.smartvowificall.ims;import java.util.*;import android.telephony.ims.stub.ImsSmsImplBase;final class NewSms extends ImsSmsImplBase{NewSms(NewMmTelFeature f){}void received(Map<String,Object> e){}void registrationChanged(boolean value){}}'''
 })

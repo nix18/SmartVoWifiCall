@@ -126,12 +126,25 @@ public final class RootIdentityMain {
         int slot = config.getInt("slot");
         Identity identity = requireCurrentIdentity(context, currentSubForSlot(context, slot), slot);
         if (!identity.iccid.equals(config.optString("iccid"))) throw new Failure("SUBSCRIPTION_CHANGED");
-        requireRadioOff(identity);
+        requireConfigRadio(identity, config, iface);
         output = new JSONObject().put("ok", true).put("code", "EGRESS_CONFIRMED");
-      } else if (mode.equals("ims-bind") && (args.length == 5 || args.length == 6)) {
+      } else if (mode.equals("coexist-check") && args.length == 5) {
+        Context context = rootContext();
+        int sub = nonNegativeInt(args[1]), slot = nonNegativeInt(args[2]);
+        Identity current = requireCurrentIdentity(context, sub, slot);
+        if (!sha256(current.iccid).equals(args[3]) || !current.homePlmn.equals(args[4]))
+          throw new Failure("SUBSCRIPTION_CHANGED");
+        requireCoexistSession(current);
+        if (!IMS_PACKAGE.equals(imsPackage(slot, 1))) throw new Failure("IMS_NOT_BOUND");
+        if (!current.sameIdentity(requireCurrentIdentity(context, sub, slot)))
+          throw new Failure("SUBSCRIPTION_CHANGED");
+        output = new JSONObject().put("ok", true).put("code", "COEXIST_CONFIRMED");
+      } else if ((mode.equals("ims-bind") && (args.length == 5 || args.length == 6))
+          || (mode.equals("ims-bind-coexist") && args.length == 6)) {
         try (ImsLock lock = new ImsLock()) {
           output = bindIms(rootContext(), nonNegativeInt(args[1]), nonNegativeInt(args[2]),
-              args[3], args[4], args.length == 6 ? packageOrEmpty(args[5]) : null);
+              args[3], args[4], args.length == 6 ? packageOrEmpty(args[5]) : null,
+              mode.equals("ims-bind-coexist"));
         }
       } else if (mode.equals("ims-current") && (args.length == 2 || args.length == 3)) {
         Context context = rootContext();
@@ -163,12 +176,14 @@ public final class RootIdentityMain {
           for (int slot = 0; slot < slots; slot++) restoreIms(context, slot);
           output = new JSONObject().put("ok", true).put("code", "IMS_RESTORED");
         }
-      } else if (mode.equals("prepare") && args.length == 5) {
+      } else if ((mode.equals("prepare") && args.length == 5)
+          || (mode.equals("prepare-coexist") && args.length == 6)) {
         int subId = nonNegativeInt(args[1]);
         int slotId = nonNegativeInt(args[2]);
         if (slotId > 1 || !InterfaceSnapshot.validName(args[3]) || !validOutputPath(args[4]))
           throw new Failure("INVALID_ARGUMENT");
-        output = prepare(rootContext(), subId, slotId, args[3], args[4]);
+        output = prepare(rootContext(), subId, slotId, args[3], args[4],
+            mode.equals("prepare-coexist") ? args[5] : null);
       } else if (mode.equals("compat-check") && args.length == 1) {
         output = compatCheck();
       } else
@@ -501,7 +516,7 @@ public final class RootIdentityMain {
   }
 
   private static JSONObject bindIms(Context context, int subId, int slot, String key, String home,
-      String suppliedDefault) throws Exception {
+      String suppliedDefault, boolean coexist) throws Exception {
     if (new File("/data/adb/modules/smartvowificall/disable").exists()
         || new File("/data/adb/modules/smartvowificall/remove").exists()
         || new File("/data/adb/smartvowificall_ims/rollback-pending").exists())
@@ -517,7 +532,8 @@ public final class RootIdentityMain {
     Identity before = requireCurrentIdentity(context, subId, slot);
     if (!sha256(before.iccid).equals(key) || !before.homePlmn.equals(home))
       throw new Failure("SUBSCRIPTION_CHANGED");
-    requireRadioOff(before);
+    if (coexist) requireCoexistSession(before);
+    else requireRadioOff(before);
     if (!previous.equals(IMS_PACKAGE)) {
       JSONObject journal =
           new JSONObject()
@@ -825,6 +841,38 @@ public final class RootIdentityMain {
     if (readRadioLease(identity, false) == null || radioState(identity) != ExclusiveRadio.OFF)
       throw new Failure("CELLULAR_RADIO_NOT_OFF");
   }
+  // Coexistence is a read-only radio policy. It must never adopt an exclusive lease,
+  // power up a disabled modem, or silently fall back to a raw cellular interface.
+  private static void requireCoexistRadio(Identity sim, String iface) throws Exception {
+    if (radioJournal(sim.slotId).exists()) throw new Failure("COEXIST_RELEASE_REQUIRED");
+    if (radioState(sim) != ExclusiveRadio.ON) throw new Failure("COEXIST_MODEM_OFF");
+    if (!ClashConfig.isBuiltinTun(iface)) TunEgress.requireDevice(iface);
+  }
+
+  private static void requireConfigRadio(Identity sim, JSONObject config, String iface)
+      throws Exception {
+    if (!config.has("coexistSubId")) {
+      requireRadioOff(sim);
+      return;
+    }
+    if (!Integer.valueOf(sim.subId).equals(config.opt("coexistSubId")))
+      throw new Failure("SUBSCRIPTION_CHANGED");
+    requireCoexistRadio(sim, iface);
+  }
+
+  /** Recheck the root-owned candidate at provider switch and immediately before a send. */
+  private static void requireCoexistSession(Identity sim) throws Exception {
+    File file = new File(CONFIG_DIR, sim.iccid + ".json");
+    if (!validOutputPath(file.getAbsolutePath()) || !file.getCanonicalFile().equals(file))
+      throw new Failure("INVALID_OUTPUT_PATH");
+    JSONObject config = new JSONObject(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+    if (!config.has("coexistSubId")) throw new Failure("COEXIST_NOT_PREPARED");
+    String iface = TunEgress.interfaceFromSelector(config.getString("transport"));
+    validateConfig(config, sim, iface);
+    requireEgress(iface);
+    requireConfigRadio(sim, config, iface);
+  }
+
   private static String radioBootId() throws Exception {
     String value = new String(Files.readAllBytes(new File("/proc/sys/kernel/random/boot_id").toPath()),
         StandardCharsets.US_ASCII).trim();
@@ -1244,11 +1292,18 @@ public final class RootIdentityMain {
     return found;
   }
 
-  private static JSONObject prepare(
-      Context context, int subId, int slotId, String iface, String outputPath) throws Exception {
+  private static JSONObject prepare(Context context, int subId, int slotId, String iface,
+      String outputPath, String coexistKey) throws Exception {
     requireEgress(iface);
     Identity before = requireCurrentIdentity(context, subId, slotId);
-    requireRadioOff(before);
+    if (coexistKey == null) {
+      requireRadioOff(before);
+    } else {
+      if (!sha256(before.iccid).equals(coexistKey)
+          || !new File(CONFIG_DIR, before.iccid + ".json").getAbsolutePath().equals(outputPath))
+        throw new Failure("SUBSCRIPTION_CHANGED");
+      requireCoexistRadio(before, iface);
+    }
     if (!before.callStateKnown || before.callState != TelephonyManager.CALL_STATE_IDLE)
       throw new Failure("CALL_ACTIVE_OR_UNKNOWN");
     String dnsTarget = ClashConfig.isBuiltinTun(iface) ? ClashConfig.ENGINE_DNS_TARGET : "";
@@ -1265,6 +1320,7 @@ public final class RootIdentityMain {
                                .put("dns", dnsTarget)
                                .put("smsc", "");
     // No old profile, phone number, SMSC or cached IMS identity enters this candidate.
+    if (coexistKey != null) template.put("coexistSubId", before.subId);
     if (before.carrierId > 0) template.put("carrierId", before.carrierId);
     SimCredentials credentials;
     try {
@@ -1378,8 +1434,9 @@ public final class RootIdentityMain {
         throw new Failure("SUBSCRIPTION_CHANGED");
       if (!current.callStateKnown || current.callState != TelephonyManager.CALL_STATE_IDLE)
         throw new Failure("CALL_ACTIVE_OR_UNKNOWN");
-      requireEgress(TunEgress.interfaceFromSelector(config.optString("transport", "")));
-      requireRadioOff(current);
+      String iface = TunEgress.interfaceFromSelector(config.optString("transport", ""));
+      requireEgress(iface);
+      requireConfigRadio(current, config, iface);
       Os.rename(candidate.getAbsolutePath(), destination.getAbsolutePath());
     } finally {
       Arrays.fill(bytes, (byte) 0);

@@ -20,7 +20,12 @@ final class RuntimeController {
     final List<String> diagnostics = new ArrayList<>();
     String psi = "";
     int reads;
-    boolean switchDuringRead;
+    boolean switchDuringRead, denyRoute;
+    int routeChecks;
+    void verifySendRoute(Binding b) {
+        routeChecks++;
+        if (denyRoute || binding != b) throw new IllegalStateException("IMS_NOT_READY");
+    }
     void smsDiagnostic(int slot,String stage,String code) { diagnostics.add(code); }
     boolean billable() { return allowed; }
     SmsServiceCentre readSmsc(Binding b, String supplied) {
@@ -32,7 +37,7 @@ final class RuntimeController {
     static final class Binding {
         final Sim sim;
         final Engine engine = new Engine();
-        boolean registered = true;
+        boolean registered = true, coexist;
         Binding(String key) { sim = new Sim(key); }
     }
     static final class Sim { final Policy policy; Sim(String key) { policy = new Policy(key); } }

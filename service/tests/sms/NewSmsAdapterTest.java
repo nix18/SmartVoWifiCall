@@ -64,6 +64,11 @@ public final class NewSmsAdapterTest {
     Env uncertain=new Env(true);uncertain.rt.binding.engine.failure=new RuntimeException();uncertain.submit(1,submit());uncertain.drain();uncertain.drain();eq(1,uncertain.rt.binding.engine.calls);eq("1:false",uncertain.results.get(0));
   }
   static void gate(){
+    Env shared=new Env(true);shared.rt.binding.coexist=true;shared.rt.denyRoute=true;
+    shared.submit(9,submit());shared.drain();eq(1,shared.rt.routeChecks);eq(0,shared.rt.binding.engine.calls);
+    eq(Arrays.asList("9:false"),shared.results);
+    shared.rt.denyRoute=false;shared.submit(10,submit());shared.drain();
+    eq(2,shared.rt.routeChecks);eq(1,shared.rt.binding.engine.calls);eq("10:true",shared.results.get(1));
     Env e=new Env(true);e.rt.allowed=false;e.submit(1,submit());e.rt.allowed=true;e.drain();eq(0,e.rt.binding.engine.calls);eq("1:false",e.results.get(0));
     Env after=new Env(true);after.submit(1,submit());after.rt.allowed=false;after.drain();eq(0,after.rt.binding.engine.calls);
     Env changed=new Env(true);RuntimeController.Binding old=changed.rt.binding;changed.submit(1,submit());changed.rt.binding=new RuntimeController.Binding("SIM-B");changed.drain();eq(0,old.engine.calls);eq(0,changed.rt.binding.engine.calls);

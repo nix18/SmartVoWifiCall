@@ -54,7 +54,10 @@ subprocess.run([str(JDK / "bin/javac.exe"), "-encoding", "UTF-8", "--release", "
 subprocess.run([str(JDK / "bin/java.exe"), "-cp", str(OUT), "EngineNetworkSnapshotTest"], check=True)
 
 subprocess.run([str(JDK / "bin/javac.exe"), "-encoding", "UTF-8", "--release", "8", "-d", str(OUT),
-                 str(SOURCE / "policy/FallbackPolicy.java"), str(HERE / "FallbackPolicyTest.java")], check=True)
+                 str(SOURCE / "policy/FallbackPolicy.java"), str(HERE / "FallbackPolicyTest.java"),
+                 str(SOURCE / "policy/RegistrationRouting.java"), str(SOURCE / "policy/CellularCoexistence.java"),
+                 str(HERE / "CellularCoexistenceTest.java")], check=True)
+subprocess.run([str(JDK / "bin/java.exe"), "-cp", str(OUT), "CellularCoexistenceTest"], check=True)
 subprocess.run([str(JDK / "bin/java.exe"), "-cp", str(OUT), "FallbackPolicyTest"], check=True)
 
 subprocess.run([str(JDK / "bin/javac.exe"), "-encoding", "UTF-8", "--release", "8", "-d", str(OUT),
@@ -117,5 +120,5 @@ classpath = os.pathsep.join([str(ROOT / "deps/android-system.jar"), str(ANDROID)
 subprocess.run([str(JDK / "bin/javac.exe"), "-encoding", "UTF-8", "-source", "8", "-target", "8",
                 "-Xlint:-options", "-classpath", classpath, "-d", str(ANDROID_OUT),
                 *map(str, sources[:4]), *map(str, android_sources)], check=True)
-subprocess.run([str(JDK / "bin/java.exe"), "-cp", os.pathsep.join([str(ANDROID_OUT), str(ANDROID)]),
+subprocess.run([str(JDK / "bin/java.exe"), "-cp", os.pathsep.join([str(ANDROID_OUT), classpath]),
                 "com.smartvowificall.ims.root.RootIdentityValidationTest"], check=True)

@@ -60,6 +60,7 @@ final class NewSms extends ImsSmsImplBase {
             throw new IllegalStateException("SMS_BINDING_CHANGED");
           SmsServiceCentre centre = SmsServiceCentre.needsAddress(smsc) || "23410".equals(b.sim.policy.homePlmn)
               ? feature.rt.readSmsc(b, smsc) : new SmsServiceCentre(smsc, "");
+          if (b.coexist) feature.rt.verifySendRoute(b);
           if(feature.binding()!=b||!feature.rt.billable(feature.slot)||!b.registered) throw new IllegalStateException("SMS_BINDING_CHANGED");
           Map<String,Object> result=b.engine.sendSmsPdu(centre.address,data,centre.psi);
           ok=Boolean.TRUE.equals(result.get("rpAck"));

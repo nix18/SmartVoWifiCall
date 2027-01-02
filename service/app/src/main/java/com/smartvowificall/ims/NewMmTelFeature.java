@@ -38,8 +38,8 @@ final class NewMmTelFeature extends MmTelFeature {
   }
   RuntimeController.Binding binding() {
     RuntimeController.Binding b = rt.bindings.get(slot);
-    return b != null && b.sim.policy.subId == subId && b.sim.policy.simKey.equals(simKey) ? b
-                                                                                          : null;
+    return b != null && b.providerAllowed() && b.sim.policy.subId == subId
+        && b.sim.policy.simKey.equals(simKey) ? b : null;
   }
   public synchronized void onFeatureReady() {
     publishedCaps = -1;

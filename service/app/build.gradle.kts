@@ -35,7 +35,7 @@ android {
         minSdk = 33
         targetSdk = 37
         versionCode = 31
-        versionName = "0.6.11-dev"
+        versionName = "0.6.11-coexist.1"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 

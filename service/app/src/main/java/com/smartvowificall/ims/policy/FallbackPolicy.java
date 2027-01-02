@@ -150,6 +150,8 @@ public final class FallbackPolicy {
   }
 
   public static String describe(String code) {
+    if ("COEXIST_SIM_CHANGED".equals(code)) return "SIM 已更换，请关闭此卡网络通话后重新选择模式";
+    if ("COEXIST_RELEASE_REQUIRED".equals(code)) return "等待原有蜂窝独占控制释放";
     if (RADIO_CONTROL_OVERRIDDEN.equals(code))
       return "蜂窝无线电被重新开启，已暂停此卡网络通话；需要时请重新开启卡槽";
     if (NO_EGRESS_SELECTED.equals(code)) return "未选择连接";

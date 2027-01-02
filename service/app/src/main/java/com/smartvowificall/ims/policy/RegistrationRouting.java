@@ -16,6 +16,24 @@ public final class RegistrationRouting {
   }
   private RegistrationRouting() { }
 
+  /** Shared radio: keep the native provider during probes, and return it on idle loss. */
+  public static Result synchronizeShared(boolean registered, boolean allowCalls,
+      boolean busy, Backend backend) throws Exception {
+    String current = backend.current();
+    if (current == null) throw new IllegalStateException("IMS_CONFIG_UNKNOWN");
+    boolean owned = OWN_PACKAGE.equals(current);
+    boolean wanted = registered && allowCalls;
+    if (owned == wanted) return new Result(owned, false);
+    if (busy) return new Result(owned, true);
+    if (!wanted) {
+      backend.restoreSystem();
+      return new Result(false, false);
+    }
+    if (!current.isEmpty()) throw new IllegalStateException("OTHER_CARRIER_OVERRIDE_PRESENT");
+    backend.selectIndependent();
+    return new Result(true, false);
+  }
+
   public static Result synchronize(boolean registered, boolean frameworkCallActive,
       boolean engineCallActive, Backend backend) throws Exception {
     String current = backend.current();

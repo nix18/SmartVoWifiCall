@@ -415,8 +415,8 @@ final class RootSupervisor {
       throw new IOException("IMS_CONFIG_UNKNOWN");
     return value;
   }
-  void bind(Sim sim) throws Exception {
-    JSONObject response = identityCall("ims-bind", String.valueOf(sim.policy.subId),
+  void bind(Sim sim, boolean coexist) throws Exception {
+    JSONObject response = identityCall(coexist ? "ims-bind-coexist" : "ims-bind", String.valueOf(sim.policy.subId),
         String.valueOf(sim.policy.slotId), sim.policy.simKey, sim.policy.homePlmn,
         carrierImsDefault(sim.policy.subId, 1));
     if (!response.optBoolean("ok"))
@@ -445,6 +445,12 @@ final class RootSupervisor {
     if (!result.optBoolean("ok") || !result.optBoolean("radioOff"))
       throw new IOException("CELLULAR_RADIO_NOT_OFF");
   }
+  void verifyCoexist(Sim sim) throws Exception {
+    JSONObject result = identityCall("coexist-check", String.valueOf(sim.policy.subId),
+        String.valueOf(sim.policy.slotId), sim.policy.simKey, sim.policy.homePlmn);
+    if (!result.optBoolean("ok") || !"COEXIST_CONFIRMED".equals(result.optString("code")))
+      throw new IOException("COEXIST_NOT_READY");
+  }
   void releaseRadios() throws Exception {
     JSONObject response = identityCall("radio-release-all");
     if (!response.optBoolean("ok")) throw new IOException(response.optString("code", "RADIO_RELEASE_FAILED"));
@@ -465,14 +471,16 @@ final class RootSupervisor {
     if (!response.optBoolean("ok"))
       throw new IOException("IMS_RESTORE_FAILED");
   }
-  void start(Sim sim, String iface) throws Exception {
+  void start(Sim sim, String iface, boolean coexist) throws Exception {
     if (!com.smartvowificall.ims.network.TunEgress.validSelection(iface))
       throw new IOException("INVALID_INTERFACE");
     run("[ ! -e " + MODULE + "/disable ] && [ ! -e " + MODULE
         + "/remove ] && [ ! -e /data/adb/smartvowificall_ims/rollback-pending ]");
     String config = "/data/adb/smartvowificall_ims/config/" + sim.iccid + ".json";
-    JSONObject response = identityCall("prepare", String.valueOf(sim.policy.subId),
-        String.valueOf(sim.policy.slotId), iface, config);
+    String sub = String.valueOf(sim.policy.subId), slot = String.valueOf(sim.policy.slotId);
+    JSONObject response = coexist
+        ? identityCall("prepare-coexist", sub, slot, iface, config, sim.policy.simKey)
+        : identityCall("prepare", sub, slot, iface, config);
     if (!response.optBoolean("ok"))
       throw new IOException(response.optString("code", "CONFIG_FAILED"));
     run("sh " + MODULE + "/control.sh start " + quote(sim.iccid) + " "

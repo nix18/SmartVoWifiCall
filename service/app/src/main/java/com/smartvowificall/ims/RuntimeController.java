@@ -9,6 +9,7 @@ import com.smartvowificall.ims.clash.*;
 import com.smartvowificall.ims.engine.*;
 import com.smartvowificall.ims.network.*;
 import com.smartvowificall.ims.policy.*;
+import com.smartvowificall.ims.policy.CellularCoexistence.Mode;
 import com.smartvowificall.ims.sms.SmsServiceCentre;
 import com.smartvowificall.ims.telemetry.*;
 import java.io.OutputStream;
@@ -41,7 +42,8 @@ final class RuntimeController {
     public boolean stable() {
       return lastFullSyncSucceeded && staleSlotSince.isEmpty() && ((!bindings.isEmpty()
           && bindings.values().stream().allMatch(
-              b -> b.registered && b.providerBound && featureMatches(b.sim)))
+              b -> b.registered && ((b.coexist && !billable(b.slot()) && !b.providerBound)
+                  || (b.providerBound && featureMatches(b.sim)))))
           || (!fallbackReasons.isEmpty() && bindings.isEmpty())
           || (snapshot != null && snapshot.sims.stream().noneMatch(
               s -> PolicyEngine.eligibility(s.policy) == PolicyEngine.Reason.ELIGIBLE)));
@@ -110,7 +112,7 @@ final class RuntimeController {
   String radioPauseReason(int slot) {
     return prefs.getString("radio_pause." + slot, "");
   }
-  void setSlotEnabled(int slot, boolean v) {
+  synchronized void setSlotEnabled(int slot, boolean v) {
     if (slot < 0 || slot > 7) return;
     prefs.edit().putBoolean("slot_enabled." + slot, v).remove("radio_pause." + slot).commit();
     fallback.resetSlot(slot);
@@ -134,10 +136,63 @@ final class RuntimeController {
     }
     if (any) ed.commit();
   }
+  Mode cellularMode(PolicyEngine.Sim sim) {
+    int slot = sim.slotId;
+    return CellularCoexistence.mode(prefs.getString("coexist_sim." + slot, ""), sim.simKey,
+        prefs.getBoolean("coexist_calls." + slot, false));
+  }
+  private boolean coexistRequested(int slot) {
+    return !prefs.getString("coexist_sim." + slot, "").isEmpty();
+  }
+  private RootSupervisor.Sim verifiedSim(RootSupervisor.Snapshot current, int slot, String key)
+      throws IOException {
+    RootSupervisor.Sim found = null;
+    for (RootSupervisor.Sim sim : current.sims) {
+      if (sim.policy.slotId != slot) continue;
+      if (found != null || !sim.policy.simKey.equals(key)
+          || PolicyEngine.eligibility(sim.policy) != PolicyEngine.Reason.ELIGIBLE)
+        throw new IOException("SUBSCRIPTION_CHANGED");
+      found = sim;
+    }
+    if (found == null) throw new IOException("SUBSCRIPTION_CHANGED");
+    return found;
+  }
+  /** Opt in only after the old slot has stopped. Never inherit the exclusive call grant. */
+  void setCoexistence(int slot, String key, boolean on, Consumer<String> feedback) {
+    policyWorker.execute(() -> {
+      try {
+        RootSupervisor.Snapshot current = root.snapshot();
+        verifiedSim(current, slot, key);
+        boolean busy = current.callsActive || bindings.values().stream().anyMatch(b -> b.callActive);
+        boolean own = RegistrationRouting.OWN_PACKAGE.equals(root.currentOverride(slot));
+        synchronized (this) {
+          if (!CellularCoexistence.canSwitch(slotEnabled(slot), busy, bindings.containsKey(slot),
+                  applied.containsKey(slot), current.heldRadioSlots.contains(slot), own)) {
+            feedback.accept("请先关闭此卡网络通话，等待通话结束、原厂服务恢复后再切换");
+            return;
+          }
+          SharedPreferences.Editor edit = prefs.edit().remove("coexist_calls." + slot);
+          if (on) edit.putString("coexist_sim." + slot, key);
+          else edit.remove("coexist_sim." + slot);
+          if (!edit.commit()) throw new IOException("JOURNAL_WRITE_FAILED");
+        }
+        fallback.resetSlot(slot);
+        kick();
+        feedback.accept(on ? "已选择蜂窝共存，开启此卡网络通话后仅试注册" : "已恢复独占模式，开启此卡网络通话后生效");
+      } catch (Exception e) {
+        feedback.accept("未能确认切换条件，请刷新后重试：" + safeCode(e));
+      }
+    });
+  }
   boolean billable() {
     return billable(0) || billable(1);
   }
   boolean billable(int slot) {
+    if (coexistRequested(slot)) {
+      RootSupervisor.Snapshot current = snapshot;
+      return current != null && current.sims.stream().anyMatch(s -> s.policy.slotId == slot
+          && cellularMode(s.policy) == Mode.PREFER_WIFI && s.policy.ready);
+    }
     if (slot >= 0 && slot <= 7 && prefs.contains("slot_billable." + slot)) {
       return prefs.getBoolean("slot_billable." + slot, false);
     }
@@ -1120,12 +1175,21 @@ final class RuntimeController {
     }
   }
   boolean radioReady(Binding binding) {
-    return binding != null && Boolean.TRUE.equals(radioOff.get(binding.slot()));
+    if (binding == null) return false;
+    if (!binding.coexist) return Boolean.TRUE.equals(radioOff.get(binding.slot()));
+    RootSupervisor.Snapshot current = snapshot;
+    return current != null && ((enabled() && slotEnabled(binding.slot())) || binding.callActive)
+        && !current.heldRadioSlots.contains(binding.slot())
+        && CellularCoexistence.shared(cellularMode(binding.sim.policy))
+        && current.sims.stream().anyMatch(s -> s.policy.slotId == binding.slot()
+            && s.policy.ready && bindingMatches(binding, s));
   }
-  void verifyRadioOff(Binding binding) throws Exception {
-    if (!enabled() || !slotEnabled(binding.slot()) || !radioReady(binding))
-      throw new IllegalStateException("CELLULAR_RADIO_NOT_OFF");
-    root.verifyRadioOff(binding.sim);
+  void verifySendRoute(Binding binding) throws Exception {
+    if (!enabled() || !slotEnabled(binding.slot()) || !radioReady(binding)
+        || !binding.providerAllowed() || bindings.get(binding.slot()) != binding)
+      throw new IllegalStateException("IMS_NOT_READY");
+    if (binding.coexist) root.verifyCoexist(binding.sim);
+    else root.verifyRadioOff(binding.sim);
   }
   void setEnabled(boolean v) {
     // Master switch:
@@ -1165,21 +1229,41 @@ final class RuntimeController {
   String selection(String key) {
     return prefs.getString("selected." + key, "");
   }
-  void setBillable(boolean v) {
-    setSlotBillable(0, v);
-    setSlotBillable(1, v);
-  }
-  void setSlotBillable(int slot, boolean v) {
+  void setSlotBillable(int slot, String key, boolean coexist, boolean allow, Consumer<String> feedback) {
     policyWorker.execute(() -> {
-      Binding existing = bindings.get(slot);
-      if (snapshot == null || (existing != null && existing.callActive))
-        return;
-      prefs.edit().putBoolean("slot_billable." + slot, v).commit();
-      if (existing != null) {
-        existing.close();
-        bindings.remove(slot, existing);
+      try {
+        Binding existing = bindings.get(slot);
+        RootSupervisor.Snapshot current = root.snapshot();
+        if (current.callsActive || bindings.values().stream().anyMatch(b -> b.callActive)) {
+          feedback.accept("通话中或状态未知，未更改通话授权");
+          return;
+        }
+        if (coexistRequested(slot) != coexist) throw new IOException("MODE_CHANGED");
+        if (coexist || allow) {
+          RootSupervisor.Sim live = verifiedSim(current, slot, key);
+          if (coexist && !CellularCoexistence.shared(cellularMode(live.policy)))
+            throw new IOException("SUBSCRIPTION_CHANGED");
+          if (coexist && allow && (!slotEnabled(slot) || !bindingMatches(existing, live)
+              || !existing.registered || !existing.engine.isConnected())) {
+            feedback.accept("请先在蜂窝共存模式完成 IMS 注册，再开启通话与短信");
+            return;
+          }
+        }
+        String preference = (coexist ? "coexist_calls." : "slot_billable.") + slot;
+        if (!prefs.edit().putBoolean(preference, allow).commit()) throw new IOException("JOURNAL_WRITE_FAILED");
+        if (existing != null) {
+          if (coexist && !allow) clearSlot(slot, false, "COEXIST_PROBE");
+          else {
+            bindings.remove(slot, existing);
+            existing.close();
+          }
+        }
+        feedback.accept(allow ? "已允许此卡通话与短信，等待服务就绪" : "已关闭本应用的通话与短信授权");
+      } catch (Exception e) {
+        feedback.accept("通话授权同步失败，请刷新确认：" + safeCode(e));
+      } finally {
+        kick();
       }
-      kick();
     });
   }
   void start() {
@@ -1197,6 +1281,13 @@ final class RuntimeController {
   }
   boolean eligible(int slot) {
     RootSupervisor.Snapshot s = snapshot;
+    // Another active SIM may have already started this ImsService. Do not advertise
+    // a probe to Android when enumerating the features of that other SIM.
+    if (coexistRequested(slot)) {
+      Binding b = bindings.get(slot);
+      if (b == null || !b.coexist || !billable(slot) || (!b.registered && !b.callActive)
+          || !radioReady(b)) return false;
+    }
     return s != null && enabled() && slotEnabled(slot)
         && s.sims.stream().anyMatch(x
             -> x.policy.slotId == slot
@@ -1349,7 +1440,9 @@ final class RuntimeController {
               clearSlot(slotId, false, "SLOT_DISABLED");
             }
             deregisterAndRestoreSlot(sim);
-            try { root.releaseRadio(slotId); } catch (Exception ignored) {}
+            if (snapshot.heldRadioSlots.contains(slotId) || !coexistRequested(slotId)) {
+              try { root.releaseRadio(slotId); } catch (Exception ignored) {}
+            }
             fallback.resetSlot(slotId);
             fallbackReleasedSlots.remove(slotId);
             staleSlotSince.remove(slotId);
@@ -1382,12 +1475,15 @@ final class RuntimeController {
           String sel = selection(sim.policy.simKey);
           int selCid = ClashConfig.instanceForTun(sel);
           boolean clashExplicitlyOff = selCid >= 0 && !clashEnabled(selCid);
-          String block = fallback.evaluate(slotId, calls, held && !clashExplicitlyOff,
-              !sel.isEmpty(), clashExplicitlyOff ? FallbackPolicy.Egress.UNAVAILABLE : egressOf(sim), current != null,
-              current != null && current.registered, fallbackNow);
+          FallbackPolicy.Egress egress = clashExplicitlyOff ? FallbackPolicy.Egress.UNAVAILABLE : egressOf(sim);
+          Mode mode = cellularMode(sim.policy);
+          String block = calls ? null : CellularCoexistence.blockReason(mode, held, egress);
+          if (block == null) block = fallback.evaluate(slotId, calls, held && !clashExplicitlyOff,
+              !sel.isEmpty(), egress, current != null, current != null && current.registered, fallbackNow);
           if (block != null) {
             blocked.put(slotId, block);
-            if (held || !fallbackReleasedSlots.contains(slotId)) releaseSlots.add(slotId);
+            if (mode == Mode.EXCLUSIVE && (held || !fallbackReleasedSlots.contains(slotId)))
+              releaseSlots.add(slotId);
           }
         }
         fallbackReasons = Collections.unmodifiableMap(blocked);
@@ -1405,6 +1501,8 @@ final class RuntimeController {
             continue;
           }
           fallbackReleasedSlots.remove(slotId);
+          // A shared SIM never runs holdRadio or the pre-registration MMTel takeover.
+          if (cellularMode(sim.policy) != Mode.EXCLUSIVE) continue;
           boolean off;
           try {
             off = root.holdRadio(sim);
@@ -1444,7 +1542,7 @@ final class RuntimeController {
                 root.restore(slotId, prefs.getString("previous." + slotId, ""));
               } catch (Exception ignored) {}
             }
-            root.bind(sim);
+            root.bind(sim, false);
           }
         }
         if (!releaseSlots.isEmpty() && !calls) {
@@ -1465,7 +1563,10 @@ final class RuntimeController {
       List<PolicyEngine.Sim> sims = new ArrayList<>();
       for (RootSupervisor.Sim s : snapshot.sims) {
         selected.put(s.policy.simKey, selection(s.policy.simKey));
-        if (enabled() && slotEnabled(s.policy.slotId) && Boolean.TRUE.equals(radioOff.get(s.policy.slotId)))
+        int slot = s.policy.slotId;
+        boolean coexist = CellularCoexistence.shared(cellularMode(s.policy))
+            && !snapshot.heldRadioSlots.contains(slot) && !fallbackReasons.containsKey(slot);
+        if (enabled() && slotEnabled(slot) && (coexist || Boolean.TRUE.equals(radioOff.get(slot))))
           sims.add(s.policy);
       }
       PolicyEngine.Plan plan = PolicyEngine.evaluate(sims, selected, interfaces, applied, calls);
@@ -1503,7 +1604,7 @@ final class RuntimeController {
           throw e;
         }
         try {
-          root.start(sim, action.interfaceName);
+          root.start(sim, action.interfaceName, CellularCoexistence.shared(cellularMode(sim.policy)));
           int cid = ClashConfig.instanceForTun(action.interfaceName);
           connect(sim, action.interfaceName, cid >= 0 ? clashState(cid).netnsId : "");
           candidateStarted = true;
@@ -1523,7 +1624,7 @@ final class RuntimeController {
                 .orElse(null);
         if (sim != null && !bindings.containsKey(x.slotId) && !calls) {
           try {
-            root.start(sim, x.interfaceName);
+            root.start(sim, x.interfaceName, CellularCoexistence.shared(cellularMode(sim.policy)));
             int cid = ClashConfig.instanceForTun(x.interfaceName);
             connect(sim, x.interfaceName, cid >= 0 ? clashState(cid).netnsId : "");
             candidateStarted = true;
@@ -1555,9 +1656,12 @@ final class RuntimeController {
       status = enabled() ? (enabledSlots == 0 ? "总开关已开启 · 请开启卡槽开关"
           : voiceCount >= 2 ? "双卡网络通话已就绪"
           : voiceCount == 1 && fallbackReasons.isEmpty() ? "网络通话已就绪"
+          : regCount > 0 && fallbackReasons.isEmpty() && bindings.values().stream().anyMatch(
+              b -> b.coexist && b.registered && !billable(b.slot())) ? "蜂窝共存 · 试注册成功，电话仍由系统处理"
           : regCount > 0 && fallbackReasons.isEmpty() ? "IMS 已注册，语音能力未就绪"
           : !fallbackReasons.isEmpty()
-              ? "已切回手机网络（" + FallbackPolicy.describe(fallbackReasons.values().iterator().next()) + "）"
+              ? (coexistRequested(fallbackReasons.keySet().iterator().next()) ? "蜂窝共存（" : "已切回手机网络（")
+                  + FallbackPolicy.describe(fallbackReasons.values().iterator().next()) + "）"
           : radioPending ? "正在切换"
           : tunRequired ? "请选择可用连接"
           : "正在连接")
@@ -1606,7 +1710,7 @@ final class RuntimeController {
   boolean voiceAvailable(int slot) {
     Binding b = bindings.get(slot);
     NewMmTelFeature f = features.get(slot);
-    return b != null && b.registered && f != null && f.subId == b.sim.policy.subId
+    return b != null && b.registered && b.providerAllowed() && f != null && f.subId == b.sim.policy.subId
         && f.simKey.equals(b.sim.policy.simKey) && f.voiceAvailable();
   }
   boolean bindingMatches(Binding b, RootSupervisor.Sim sim) {
@@ -1693,19 +1797,28 @@ final class RuntimeController {
     boolean frameworkBusy = snapshot == null || snapshot.callsActive;
     for (Binding b : new ArrayList<>(bindings.values())) {
       if (bindings.get(b.slot()) != b) continue;
-      RegistrationRouting.Result route = RegistrationRouting.synchronize(
-          b.registered && b.engine.isConnected(), frameworkBusy, b.callActive,
-          new RegistrationRouting.Backend() {
-            public String current() throws Exception { return root.currentOverride(b.slot()); }
-            public void selectIndependent() throws Exception {
-              if (!b.registered || !b.engine.isConnected())
-                throw new IllegalStateException("IMS_NOT_REGISTERED");
-              root.bind(b.sim);
-            }
-            public void restoreSystem() throws Exception {
-              root.restore(b.slot(), prefs.getString("previous." + b.slot(), ""));
-            }
-          });
+      RegistrationRouting.Backend backend = new RegistrationRouting.Backend() {
+        public String current() throws Exception { return root.currentOverride(b.slot()); }
+        public void selectIndependent() throws Exception {
+          if (!b.registered || !b.engine.isConnected())
+            throw new IllegalStateException("IMS_NOT_REGISTERED");
+          if (b.coexist && (!billable(b.slot()) || !radioReady(b)))
+            throw new IllegalStateException("COEXIST_NOT_READY");
+          root.bind(b.sim, b.coexist);
+        }
+        public void restoreSystem() throws Exception {
+          root.restore(b.slot(), prefs.getString("previous." + b.slot(), ""));
+        }
+      };
+      boolean ready = b.registered && b.engine.isConnected();
+      RegistrationRouting.Result route = b.coexist
+          ? RegistrationRouting.synchronizeShared(ready && radioReady(b), billable(b.slot()),
+              frameworkBusy || bindings.values().stream().anyMatch(x -> x.callActive), backend)
+          : RegistrationRouting.synchronize(ready, frameworkBusy, b.callActive, backend);
+      if (b.coexist && b.providerBound != route.independent) {
+        b.reported = false;
+        kick();
+      }
       b.providerBound = route.independent;
       b.providerDeferred = route.deferred;
     }
@@ -1722,7 +1835,8 @@ final class RuntimeController {
       if (!slotEnabled(a.slotId)) reason = "SLOT_DISABLED";
       else if (PolicyEngine.eligibility(sim.policy) != PolicyEngine.Reason.ELIGIBLE)
         reason = "POLICY_" + PolicyEngine.eligibility(sim.policy).name();
-      else if (!Boolean.TRUE.equals(radioOff.get(a.slotId))) reason = "RADIO_NOT_CONFIRMED_OFF";
+      else if (!coexistRequested(a.slotId) && !Boolean.TRUE.equals(radioOff.get(a.slotId)))
+        reason = "RADIO_NOT_CONFIRMED_OFF";
       else if (interfaces == null || !interfaces.selection(selection(sim.policy.simKey)).available())
         reason = "POLICY_EGRESS_UNAVAILABLE";
       else reason = "POLICY_SELECTION_CHANGED";
@@ -1741,9 +1855,9 @@ final class RuntimeController {
   }
   private void deregisterAndRestoreSlot(RootSupervisor.Sim sim) {
     int slot = sim.policy.slotId;
-    try {
-      root.setVoiceServiceOverride(sim, false);
-    } catch (Exception ignored) {}
+    if (!coexistRequested(slot)) {
+      try { root.setVoiceServiceOverride(sim, false); } catch (Exception ignored) {}
+    }
     NewMmTelFeature f = features.get(slot);
     if (f != null) f.registrationChanged(false);
     registration(slot).onDeregistered(reason(ImsReasonInfo.CODE_LOCAL_NOT_REGISTERED));
@@ -1775,7 +1889,9 @@ final class RuntimeController {
     if (clearedFeature != null) clearedFeature.registrationChanged(false);
     (old == null ? registration(slot) : old.registration)
         .onDeregistered(reason(ImsReasonInfo.CODE_LOCAL_IMS_SERVICE_DOWN));
-    if (!keepProvider) root.restore(slot, prefs.getString("previous." + slot, ""));
+    if (!keepProvider && (!coexistRequested(slot)
+        || RegistrationRouting.OWN_PACKAGE.equals(root.currentOverride(slot))))
+      root.restore(slot, prefs.getString("previous." + slot, ""));
     String savedIccid = prefs.getString("iccid." + slot, "");
     if (old != null && !old.sim.iccid.isEmpty()) {
       root.stop(old.sim.iccid, slot, reason);
@@ -1820,7 +1936,7 @@ final class RuntimeController {
         if (termination instanceof Map) b.lastCallTermination = EngineState.immutableMap((Map<String, Object>) termination);
         b.ims = String.valueOf(state.get("ims"));
         b.tunnel = EngineState.text(state, "tunnel");
-        boolean registered = "REGISTERED".equals(b.ims) && isTunnelHealthy(b.tunnel) && radioReady(b);
+        boolean registered = b.engineRegistered();
         NewMmTelFeature f = features.get(b.slot());
         if (registered != b.registered) kick();
         if (registered != b.registered || !b.reported) {
@@ -1828,7 +1944,7 @@ final class RuntimeController {
           b.reported = true;
           events.record("I", "ims", "slot " + b.slot() + " plmn=" + b.sim.policy.homePlmn
               + " registered=" + registered + " tunnel=" + b.tunnel);
-          if (registered) {
+          if (registered && b.providerAllowed()) {
             b.registration.onRegistered(ImsRegistrationImplBase.REGISTRATION_TECH_IWLAN);
             if (f != null && f.subId == b.sim.policy.subId && f.simKey.equals(b.sim.policy.simKey))
               f.registrationChanged(true);
@@ -1840,7 +1956,7 @@ final class RuntimeController {
             b.registration.onDeregistered(reason(ImsReasonInfo.CODE_LOCAL_NOT_REGISTERED));
           }
         } else if (f != null && f.subId == b.sim.policy.subId && f.simKey.equals(b.sim.policy.simKey)) {
-          f.registrationChanged(registered);
+          f.registrationChanged(registered && b.providerAllowed());
         }
         int cid = ClashConfig.instanceForTun(b.iface);
         if (registered && cid >= 0) {
@@ -1893,7 +2009,8 @@ final class RuntimeController {
     }
   }
   private void syncVoiceServiceOverride(Binding b, boolean hasService) {
-    if (b == null) return;
+    // The cellular stack remains the source of ServiceState in shared mode.
+    if (b == null || b.coexist) return;
     try {
       b.voiceServiceOverride.synchronize(
           hasService && bindings.get(b.slot()) == b && b.registered && billable(b.slot()) && radioReady(b),
@@ -1963,6 +2080,7 @@ final class RuntimeController {
             .put("selectedInterface", selIface)
             .put("preferredClashNode", preferredClashNode(s.policy.simKey, Math.max(0, selCid)))
             .put("radioOff", Boolean.TRUE.equals(radioOff.get(s.policy.slotId)))
+            .put("cellularMode", cellularMode(s.policy).name())
             .put("radioLeaseMethod", root.radioLeaseMethods.getOrDefault(s.policy.slotId, "UNKNOWN"))
             .put("featureAttached", featureMatches(s));
         row.put("voiceAvailable", voiceAvailable(s.policy.slotId));
@@ -2021,6 +2139,7 @@ final class RuntimeController {
   final class Binding implements EngineSession.Listener {
     final RootSupervisor.Sim sim;
     final String iface, clashNetnsId;
+    final boolean coexist;
     final EngineSession engine;
     final ImsRegistrationImplBase registration;
     volatile boolean registered, reported, callActive, providerBound, providerDeferred;
@@ -2034,6 +2153,7 @@ final class RuntimeController {
     volatile Map<String, Object> lastCallTermination = Collections.emptyMap();
     Binding(RootSupervisor.Sim sim, String iface, String clashNetnsId) {
       this.sim = sim;
+      coexist = CellularCoexistence.shared(cellularMode(sim.policy));
       this.iface = iface == null ? "" : iface;
       this.clashNetnsId = clashNetnsId == null ? "" : clashNetnsId;
       registration = registrationFor(sim);
@@ -2054,6 +2174,13 @@ final class RuntimeController {
     int slot() {
       return sim.policy.slotId;
     }
+    boolean engineRegistered() {
+      return radioReady(this) && (coexist ? CellularCoexistence.registered(ims, tunnel)
+          : "REGISTERED".equals(ims) && isTunnelHealthy(tunnel));
+    }
+    boolean providerAllowed() {
+      return !coexist || (providerBound && billable(slot()) && radioReady(this));
+    }
     public void onEvent(EngineSession.Identity identity, EngineState.Event event) {
       worker.execute(() -> {
         if (bindings.get(slot()) != this)
@@ -2068,7 +2195,7 @@ final class RuntimeController {
           String nextTun = EngineState.text(event.data, "tunnel");
           if (nextIms != null && !nextIms.isEmpty()) ims = nextIms;
           if (nextTun != null && !nextTun.isEmpty()) tunnel = nextTun;
-          boolean healthy = "REGISTERED".equals(ims) && isTunnelHealthy(tunnel) && radioReady(this);
+          boolean healthy = engineRegistered();
           if (!healthy) {
             boolean wasRegistered = registered;
             registered = false;

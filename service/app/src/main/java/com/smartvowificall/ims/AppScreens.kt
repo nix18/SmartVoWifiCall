@@ -58,6 +58,7 @@ import top.yukonga.miuix.kmp.icon.extended.Copy
 import top.yukonga.miuix.kmp.icon.extended.Ok
 import top.yukonga.miuix.kmp.icon.extended.Refresh
 import top.yukonga.miuix.kmp.preference.SwitchPreference
+import com.smartvowificall.ims.policy.CellularCoexistence.Mode
 
 @Immutable
 data class SimCardUi(
@@ -71,6 +72,7 @@ data class SimCardUi(
     val mainland: Boolean,
     val slotEnabled: Boolean = false,
     val slotBillable: Boolean = false,
+    val cellularMode: Mode = Mode.EXCLUSIVE,
     val selectedInterface: String,
     val activeProxyNode: String = "",
     val radioOff: Boolean,
@@ -84,7 +86,9 @@ data class SimCardUi(
     val fallbackReason: String = "",
     val carrierProfileHint: String = "",
     val diagnosticSummary: String = "底层状态未知"
-)
+) {
+    val coexist: Boolean get() = cellularMode != Mode.EXCLUSIVE
+}
 
 @Immutable
 data class InterfaceRowUi(
@@ -217,7 +221,8 @@ fun OverviewPage(
     actionFeedback: String,
     onToggleEnabled: (Boolean) -> Unit,
     onToggleSlotEnabled: (Int, Boolean) -> Unit,
-    onRequestSlotBillableToggle: (Int, Boolean) -> Unit,
+    onCoexistence: (SimCardUi, Boolean) -> Unit,
+    onRequestSlotBillableToggle: (SimCardUi, Boolean) -> Unit,
     onSelectSimInterface: (String, String) -> Unit,
     onUseBuiltinTunForSlot: (Int, Int) -> Unit,
     onRefreshAll: () -> Unit
@@ -252,6 +257,7 @@ fun OverviewPage(
         !state.enabled -> "全部后台已停机省电"
         voiceSims.size >= 2 -> "双卡网络通话已就绪"
         voiceSims.size == 1 -> "网络通话已连接"
+        registeredSims.any { it.cellularMode == Mode.PROBE } -> "试注册成功 · 未接管电话"
         registeredSims.isNotEmpty() -> "语音能力未就绪"
         enabledSims.isEmpty() -> "总开关已开启"
         else -> "等待网络通话连接"
@@ -424,7 +430,8 @@ fun OverviewPage(
                     sim = sim,
                     masterEnabled = state.enabled,
                     onToggleSlotEnabled = { on -> onToggleSlotEnabled(sim.slotId, on) },
-                    onRequestSlotBillableToggle = { on -> onRequestSlotBillableToggle(sim.slotId, on) },
+                    onCoexistence = { on -> onCoexistence(sim, on) },
+                    onRequestSlotBillableToggle = { on -> onRequestSlotBillableToggle(sim, on) },
                     onPickInterface = { pickerSim = sim },
                     onUseBuiltinTun = { cid -> onUseBuiltinTunForSlot(sim.slotId, cid) }
                 )
@@ -453,6 +460,7 @@ private fun SimCardView(
     sim: SimCardUi,
     masterEnabled: Boolean,
     onToggleSlotEnabled: (Boolean) -> Unit,
+    onCoexistence: (Boolean) -> Unit,
     onRequestSlotBillableToggle: (Boolean) -> Unit,
     onPickInterface: () -> Unit,
     onUseBuiltinTun: (Int) -> Unit
@@ -463,14 +471,17 @@ private fun SimCardView(
         !sim.eligible -> "SIM 未就绪"
         !masterEnabled -> "总开关已关"
         !sim.slotEnabled -> "未开启"
+        sim.cellularMode == Mode.SIM_CHANGED -> "请重新确认 SIM"
+        sim.cellularMode == Mode.PROBE && sim.registered -> "试注册成功"
         sim.registered && !sim.voiceAvailable -> "已注册 · 语音未就绪"
         sim.registered -> "已注册"
-        sim.fallbackReason.isNotEmpty() -> "已回退蜂窝"
+        sim.fallbackReason.isNotEmpty() -> if (sim.coexist) "未接管" else "已回退蜂窝"
         sim.tunnelState == "CONNECTING" || sim.imsState == "REGISTERING" -> "连接中"
         else -> "等待连接"
     }
     val statePillColor = when {
         !sim.eligible || !masterEnabled || !sim.slotEnabled -> p.textSecondary
+        sim.cellularMode == Mode.PROBE && sim.registered -> p.accentBlue
         sim.registered && !sim.voiceAvailable -> p.accentOrange
         sim.registered -> p.accentGreen
         sim.fallbackReason.isNotEmpty() -> p.accentOrange
@@ -545,7 +556,11 @@ private fun SimCardView(
         }
         if (masterEnabled && sim.slotEnabled && sim.registered && !sim.voiceAvailable) {
             Text(
-                text = "IMS 已注册，但语音能力未就绪。请检查系统的 Wi-Fi 通话开关及本卡的通话授权。",
+                text = when {
+                    sim.cellularMode == Mode.PROBE -> "试注册成功。系统仍处理电话和短信，确认后可开启下方通话授权。"
+                    sim.coexist && !sim.providerBound -> "IMS 已注册，等待系统空闲后切换电话服务。"
+                    else -> "IMS 已注册，但语音能力未就绪。请检查系统的 Wi-Fi 通话开关及本卡的通话授权。"
+                },
                 color = p.accentOrange,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp)
@@ -553,7 +568,7 @@ private fun SimCardView(
         }
         if (sim.fallbackReason.isNotEmpty() && masterEnabled) {
             Text(
-                text = "当前已回退蜂窝：${sim.fallbackReason}",
+                text = (if (sim.coexist) "共存模式：" else "当前已回退蜂窝：") + sim.fallbackReason,
                 color = p.accentOrange,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
@@ -567,6 +582,8 @@ private fun SimCardView(
             summary = when {
                 !sim.eligible -> "此卡槽当前未就绪，无法启用"
                 !masterEnabled -> "已记录开关状态；打开上方总开关后生效"
+                sim.cellularMode == Mode.SIM_CHANGED -> "SIM 已更换，请先关闭此卡网络通话并重新确认共存设置"
+                sim.slotEnabled && sim.coexist -> "保留蜂窝，通过所选 TUN 尝试注册 VoWiFi"
                 sim.slotEnabled -> "关闭此卡蜂窝信号，通过所选 TUN 拉起 VoWiFi"
                 else -> "保持系统原厂蜂窝与 IMS，不接管此卡槽"
             },
@@ -575,8 +592,25 @@ private fun SimCardView(
         )
         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
         SwitchPreference(
-            title = "允许卡槽 ${sim.slotId + 1} 通话与短信",
-            summary = if (sim.slotBillable) "允许此卡拨打电话和收发短信（按套餐计费）" else "仅保持连接，拦截此卡外呼与短信发送",
+            title = "保留蜂窝数据（实验）",
+            summary = when {
+                sim.cellularMode == Mode.SIM_CHANGED -> "新 SIM 不继承授权。请先关闭此选项，再按需重新开启。"
+                sim.slotEnabled -> if (sim.coexist) "蜂窝共存中 · 切换前请先关闭本卡网络通话" else "独占模式 · 切换前请先关闭本卡网络通话"
+                sim.coexist -> "不更改默认数据卡或漫游设置；蜂窝仍可能计费"
+                else -> "关闭时使用原独占模式。开启后首次只试注册。"
+            },
+            checked = sim.coexist,
+            onCheckedChange = onCoexistence
+        )
+        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+        SwitchPreference(
+            title = if (sim.coexist) "Wi-Fi 通话优先 · 通话与短信" else "允许卡槽 ${sim.slotId + 1} 通话与短信",
+            summary = when {
+                sim.coexist && sim.slotBillable -> "注册后接管；掉线后空闲时交还系统，蜂窝可能计费"
+                sim.coexist -> "仅试注册，不接管电话与短信。系统仍可能使用蜂窝。"
+                sim.slotBillable -> "允许此卡拨打电话和收发短信（按套餐计费）"
+                else -> "仅保持连接，拦截此卡外呼与短信发送"
+            },
             checked = sim.slotBillable,
             onCheckedChange = onRequestSlotBillableToggle
         )
@@ -611,10 +645,11 @@ private fun SimCardView(
             ) {
                 MetricCell(
                     label = "蜂窝 / 语音",
-                    value = if (sim.radioOff) {
-                        if (sim.voiceServiceOverride) "蜂窝关 · 可通话" else "蜂窝已关"
-                    } else {
-                        "蜂窝开启"
+                    value = when {
+                        sim.radioOff -> if (sim.voiceServiceOverride) "蜂窝关 · 可通话" else "蜂窝已关"
+                        sim.coexist && sim.voiceAvailable -> "保留 · Wi-Fi 优先"
+                        sim.coexist -> "由系统管理"
+                        else -> "蜂窝开启"
                     },
                     valueColor = if (sim.radioOff && sim.voiceServiceOverride) p.accentGreen else p.textSecondary,
                     modifier = Modifier.weight(1f)

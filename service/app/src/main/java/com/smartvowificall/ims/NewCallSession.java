@@ -109,7 +109,7 @@ final class NewCallSession extends ImsCallSessionImplBase {
         try {
           if (!ownsBinding())
             throw new IllegalStateException("STALE_BINDING");
-          feature.rt.verifyRadioOff(owner);
+          feature.rt.verifySendRoute(owner);
           if (!ownsBinding() || !owner.registered) throw new IllegalStateException("IMS_NOT_REGISTERED");
           value = owner.engine.dial(callee);
         } catch (Exception e) {

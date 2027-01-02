@@ -1,10 +1,10 @@
-name: Build fixed cannery artifacts
+name: Build cellular coexistence experiment
 
 on:
   workflow_dispatch:
   push:
     branches:
-      - build/fixed-cannery
+      - experiment/cellular-coexistence
 
 permissions:
   contents: read
@@ -13,8 +13,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    env:
-      SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -72,19 +70,19 @@ jobs:
           print(meta['artifact'], len(binary), meta['sha256'])
           PY
 
-      - name: Prepare signing keystore
+      - name: Test cellular coexistence and existing routing policies
         run: |
-          if [ -n "$SIGNING_KEYSTORE_B64" ]; then
-            printf '%s' "$SIGNING_KEYSTORE_B64" | base64 -d > service/local-signing.p12
-            echo "using repository signing secret"
-          else
-            keytool -genkeypair -keystore service/local-signing.p12 -storetype PKCS12 \
-              -storepass local-development -keypass local-development \
-              -alias smartvowificall -keyalg RSA -keysize 3072 -validity 10000 \
-              -dname "CN=SmartVoWifiCall Local Development"
-            echo "::warning::SIGNING_KEYSTORE_B64 secret not set; generated an ephemeral signing key"
-          fi
-          keytool -list -keystore service/local-signing.p12 -storepass local-development -alias smartvowificall
+          src=service/app/src/main/java/com/smartvowificall/ims/policy
+          suite=service/tests/policy
+          out="$RUNNER_TEMP/coexist-tests"
+          mkdir -p "$out"
+          javac --release 8 -encoding UTF-8 -d "$out" \
+            "$src"/{CellularCoexistence,ExclusiveRadio,RegistrationRouting,FallbackPolicy}.java \
+            "$suite"/{CellularCoexistence,ExclusiveRadio,RegistrationRouting,FallbackPolicy}Test.java
+          for test in CellularCoexistence ExclusiveRadio RegistrationRouting FallbackPolicy; do
+            java -ea -cp "$out" "${test}Test"
+          done
+          python3 -I -X utf8 service/tests/policy/test_coexistence.py
 
       - name: Test engine
         working-directory: engine
@@ -93,12 +91,22 @@ jobs:
           go test ./...
 
       - name: Build APK, engine and module
-        run: python3 service/tools/build_ci.py
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+        run: |
+          test -n "$SIGNING_KEYSTORE_B64" || { echo "::error::The existing fork signing key is required"; exit 1; }
+          umask 077
+          trap 'rm -f service/local-signing.p12' EXIT
+          printf '%s' "$SIGNING_KEYSTORE_B64" | base64 -d > service/local-signing.p12
+          unset SIGNING_KEYSTORE_B64
+          test -s service/local-signing.p12
+          python3 service/tools/build_ci.py
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs service/dist/SmartVoWifiCall.apk
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: smartvowificall-fixed-${{ github.run_number }}
+          name: smartvowificall-coexist-${{ github.run_number }}
           path: service/dist/*
           if-no-files-found: error
           retention-days: 30

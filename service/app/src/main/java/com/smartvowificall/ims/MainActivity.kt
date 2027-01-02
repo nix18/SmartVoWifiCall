@@ -73,7 +73,7 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var activeDownloadCancel: AtomicBoolean? = null
     private var pendingExportSanitized: Boolean = true
-    private var pendingBillableSlot: Int = 0
+    private var pendingBillableSim: SimCardUi? = null
     private var pendingImportClashId: Int = 0
     private var pendingScanClashId: Int = 0
     private var connectionsCoreId by mutableIntStateOf(0)
@@ -81,10 +81,10 @@ class MainActivity : ComponentActivity() {
 
     private val audioPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            val slot = pendingBillableSlot
-            rt.setSlotBillable(slot, granted)
-            overviewFeedback = if (granted) "已启用卡槽 ${slot + 1} 通话与短信" else "未授予麦克风权限，卡槽 ${slot + 1} 通话与短信未启用"
-            syncStateFromController()
+            val sim = pendingBillableSim
+            pendingBillableSim = null
+            if (granted && sim != null) applyBillable(sim, true)
+            else showPolicyResult("未更改通话授权。请确认麦克风权限和当前 SIM 后重试。")
         }
 
     private val cameraPermLauncher =
@@ -184,7 +184,8 @@ class MainActivity : ComponentActivity() {
                         overviewFeedback = if (on) "已开启卡槽 ${slot + 1} 网络通话" else "已关闭卡槽 ${slot + 1} 网络通话，正在恢复原厂蜂窝…"
                         syncStateFromController()
                     },
-                    onRequestSlotBillableToggle = { slot, on -> handleSlotBillableToggle(slot, on) },
+                    onCoexistence = ::handleCoexistence,
+                    onRequestSlotBillableToggle = ::handleSlotBillableToggle,
                     onSelectSimInterface = { simKey, iface ->
                         rt.select(simKey, iface)
                         overviewFeedback = if (com.smartvowificall.ims.network.TunEgress.isSystemRoute(iface))
@@ -586,32 +587,58 @@ class MainActivity : ComponentActivity() {
         qrScannerLauncher.launch(intent)
     }
 
-    private fun handleSlotBillableToggle(slot: Int, on: Boolean) {
-        if (!on) {
-            rt.setSlotBillable(slot, false)
-            overviewFeedback = "已关闭卡槽 ${slot + 1} 通话与短信发送，仅保持连接"
-            syncStateFromController()
+    private fun showPolicyResult(message: String) {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                overviewFeedback = message
+                syncStateFromController()
+            }
+        }
+    }
+
+    private fun handleCoexistence(sim: SimCardUi, on: Boolean) {
+        if (sim.slotEnabled || !sim.eligible) {
+            showPolicyResult("请先关闭卡槽 ${sim.slotId + 1} 网络通话，等待 SIM 就绪后再切换")
             return
         }
         AlertDialog.Builder(this)
-            .setTitle("启用卡槽 ${slot + 1} 通话与短信")
-            .setMessage("启用后卡槽 ${slot + 1} 可使用系统电话和短信，费用按运营商套餐收取。仅测试连接时请保持关闭。")
+            .setTitle(if (on) "保留卡槽 ${sim.slotId + 1} 的蜂窝数据？" else "恢复蜂窝独占模式？")
+            .setMessage(if (on)
+                "先通过选定的 TUN 试注册，不接管系统电话和短信。注册成功后可单独授权 Wi-Fi 通话优先。\n\n" +
+                    "不会切换默认数据卡或修改漫游设置。蜂窝仍可计费，代理也可能消耗移动流量。运营商可能不允许双注册，测试期间来电、短信可能受影响。"
+            else "下次开启此卡网络通话时将关闭该卡蜂窝，并恢复原独占模式的通话授权。")
+            .setPositiveButton(if (on) "仅试注册" else "恢复独占") { _, _ ->
+                rt.setCoexistence(sim.slotId, sim.simKey, on) { showPolicyResult(it) }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun applyBillable(sim: SimCardUi, on: Boolean) {
+        rt.setSlotBillable(sim.slotId, sim.simKey, sim.coexist, on) { showPolicyResult(it) }
+    }
+
+    private fun handleSlotBillableToggle(sim: SimCardUi, on: Boolean) {
+        if (!on) {
+            applyBillable(sim, false)
+            return
+        }
+        if (sim.coexist && !sim.registered) {
+            showPolicyResult("请先使用 TUN 完成此卡的 IMS 试注册")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("启用卡槽 ${sim.slotId + 1} 通话与短信")
+            .setMessage(if (sim.coexist)
+                "注册成功后优先使用 Wi-Fi 通话。失去注册时，空闲后交还系统电话服务，普通电话和短信可能通过蜂窝计费。此模式不保证阻止漫游。紧急呼叫仍由系统处理。"
+            else "启用后可使用系统电话和短信，费用按运营商套餐收取。仅测试连接时请保持关闭。")
             .setPositiveButton("启用") { _, _ ->
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    pendingBillableSlot = slot
+                    pendingBillableSim = sim
                     audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                } else {
-                    rt.setSlotBillable(slot, true)
-                    overviewFeedback = "已启用卡槽 ${slot + 1} 通话与短信"
-                    syncStateFromController()
-                }
+                } else applyBillable(sim, true)
             }
-            .setNegativeButton("保持关闭") { _, _ ->
-                syncStateFromController()
-            }
-            .setOnCancelListener {
-                syncStateFromController()
-            }
+            .setNegativeButton("保持关闭", null)
             .show()
     }
 
@@ -825,6 +852,7 @@ class MainActivity : ComponentActivity() {
                         mainland = mainland,
                         slotEnabled = rt.slotEnabled(s.policy.slotId),
                         slotBillable = rt.billable(s.policy.slotId),
+                        cellularMode = rt.cellularMode(s.policy),
                         selectedInterface = selIface,
                         activeProxyNode = activeNode,
                         radioOff = java.lang.Boolean.TRUE == rt.radioOff[s.policy.slotId],
@@ -994,7 +1022,8 @@ private fun MainShell(
     onPollConnections: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onToggleSlotEnabled: (Int, Boolean) -> Unit,
-    onRequestSlotBillableToggle: (Int, Boolean) -> Unit,
+    onCoexistence: (SimCardUi, Boolean) -> Unit,
+    onRequestSlotBillableToggle: (SimCardUi, Boolean) -> Unit,
     onSelectSimInterface: (String, String) -> Unit,
     onUseBuiltinTunForSlot: (Int, Int) -> Unit,
     onRefreshAll: () -> Unit,
@@ -1080,6 +1109,7 @@ private fun MainShell(
                         actionFeedback = overviewFeedback,
                         onToggleEnabled = onToggleEnabled,
                         onToggleSlotEnabled = onToggleSlotEnabled,
+                        onCoexistence = onCoexistence,
                         onRequestSlotBillableToggle = onRequestSlotBillableToggle,
                         onSelectSimInterface = onSelectSimInterface,
                         onUseBuiltinTunForSlot = onUseBuiltinTunForSlot,
